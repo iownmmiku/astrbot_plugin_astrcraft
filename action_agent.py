@@ -65,6 +65,21 @@ EXCLUDED_TOOLS = (
     # 提交任务后**不需要轮询**：下一轮自然就能看到结果。
     "mc_task_status",
     "mc_task_cancel",
+    # **给主人用的"朋友接口"也不算她的手**：问她在干嘛、问心情和人格、来拜访她、
+    # 教她经验、替她定长期目标——这些是 QQ 那头的人对她做的事，
+    # 自己过日子时用不上，却每一轮 ReAct 都随请求发出去，约占工具说明的一成。
+    # mc_knowledge_add 会把内容记成"主人教的"，她自己调用会记错来源；
+    # 定目标或暂停/恢复目标会让自主循环把控制权交给"主人的目标"。
+    # 注意：这里的注释不能写半角右括号，check_capabilities 按第一个右括号截取这个元组。
+    "mc_whats_she_doing",
+    "mc_her_persona",
+    "mc_persona_list",
+    "mc_her_wish",
+    "mc_visit",
+    "mc_knowledge_add",
+    "mc_set_goal",
+    "mc_goal_pause",
+    "mc_goal_resume",
 )
 
 # 单轮自主行动最多调几次工具。

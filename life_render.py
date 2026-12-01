@@ -65,6 +65,7 @@ from typing import Any, Awaitable, Callable
 from astrbot.api import logger
 import time as _t
 
+from .fileio import atomic_write_text
 from .inbox import Inbox, type_of
 from .life_types import HOLD_RELEASE, HOLD_WHY, Hold, LifeDecision
 
@@ -651,9 +652,9 @@ class PromptRenderMixin:
                 # LLM 自己写的任务清单也要存：重启后她接着自己的清单干
                 "todos": self._todos,
             }
-            (self._data_dir / "life.json").write_text(
-                json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"
-            )
+            # 原子写入：原来直接覆盖，写到一半崩溃会丢掉她的打算、计划和任务清单
+            atomic_write_text(self._data_dir / "life.json",
+                              json.dumps(payload, ensure_ascii=False, indent=1))
         except Exception as exc:  # noqa: BLE001
             logger.info("保存生活状态失败：%s", exc)
 

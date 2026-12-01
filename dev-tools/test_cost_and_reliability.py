@@ -22,7 +22,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _paths  # noqa: E402
@@ -489,6 +489,117 @@ class ReadLoopTests(unittest.IsolatedAsyncioTestCase):
         client._handle_line = lambda line: seen.append(json.loads(line)["id"])
         await client._read_loop(proc)
         self.assertEqual(seen, list(range(300)))
+
+
+# ---------------------------------------------------------------- 10. 记忆攒批保存
+class CountingMemory:
+    def __init__(self):
+        self.remembered = []
+        self.saves = 0
+
+    def remember(self, kind, text, **kw):
+        self.remembered.append(text)
+
+    def save(self, force=False):
+        self.saves += 1
+
+
+def memory_plugin():
+    p = object.__new__(Plugin)
+    p.config = {}
+    p.memory = CountingMemory()
+    p._background_tasks = set()
+    p._terminating = False
+    return p
+
+
+class MemorySaveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_many_memories_one_save_per_window(self):
+        p = memory_plugin()
+        p.MEMORY_SAVE_INTERVAL = 0.1
+        for i in range(8):
+            await p._maybe_remember("social", f"第 {i} 句聊天")
+        self.assertEqual(len(p.memory.remembered), 8)  # 记忆照常记进内存
+        self.assertEqual(p.memory.saves, 1)  # 原来是 8 次整份重写
+        await asyncio.sleep(0.2)
+        self.assertEqual(p.memory.saves, 2)  # 窗口结束补存一次，新记忆不会一直不落盘
+        await asyncio.gather(*list(p._background_tasks))
+
+    async def test_switch_off_skips_everything(self):
+        p = memory_plugin()
+        p.config = {"remember_experiences": False}
+        await p._maybe_remember("social", "不该记")
+        self.assertEqual((p.memory.remembered, p.memory.saves), ([], 0))
+
+
+# ---------------------------------------------------------------- 11. 原子写入
+fileio = _paths.plugin_module("fileio")
+inbox_mod = _paths.plugin_module("inbox")
+
+
+class AtomicWriteTests(unittest.IsolatedAsyncioTestCase):
+    def test_failed_replace_keeps_old_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            fileio.atomic_write_text(path, '{"v": 1}')
+            with patch.object(fileio.os, "replace", side_effect=OSError("磁盘满了")):
+                with self.assertRaises(OSError):
+                    fileio.atomic_write_text(path, '{"v": 2}')
+            self.assertEqual(path.read_text(encoding="utf-8"), '{"v": 1}')  # 旧内容完好
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["state.json"])  # 临时文件已清掉
+
+    def test_inbox_roundtrip_and_corrupt_file_is_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "inbox.json"
+            box = inbox_mod.Inbox(path)
+            box.push("owner", "去砍树")
+            self.assertEqual(len(inbox_mod.Inbox(path)), 1)  # 跨重启还在
+            path.write_text("{半截 JSON", encoding="utf-8")
+            with self.assertLogs("astrbot", level="WARNING"):
+                restored = inbox_mod.Inbox(path)
+            self.assertEqual(len(restored), 0)
+            self.assertEqual((Path(d) / "inbox.json.corrupt").read_text(encoding="utf-8"), "{半截 JSON")
+
+    def test_inbox_save_failure_is_logged_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = inbox_mod.Inbox(Path(d) / "inbox.json")
+            with patch.object(inbox_mod, "atomic_write_text", side_effect=OSError("只读")):
+                with self.assertLogs("astrbot", level="WARNING") as logs:
+                    box._save()
+                    box._save()
+                    box._save()
+            self.assertEqual(len(logs.records), 1)  # 连续失败只报一次
+
+    def test_life_state_uses_atomic_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop, _ = make_loop()
+            loop._data_dir = Path(d)
+            loop._intention = "盖个小木屋"
+            loop._save_state()
+            data = json.loads((Path(d) / "life.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["intention"], "盖个小木屋")
+            render = _paths.plugin_module("life_render")
+            with patch.object(render, "atomic_write_text", side_effect=OSError("磁盘满了")):
+                loop._intention = "改主意了"
+                loop._save_state()  # 失败只记日志，不抛
+            data = json.loads((Path(d) / "life.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["intention"], "盖个小木屋")  # 原档完好
+
+
+# ---------------------------------------------------------------- 12. 自主代理工具集
+class AgentToolsetTests(unittest.TestCase):
+    def test_owner_only_tools_are_not_sent(self):
+        agent_mod = _paths.plugin_module("action_agent")
+        names = ["mc_status", "mc_chop_tree", "mc_say", "mc_knowledge_note", "mc_her_memories",
+                 "mc_goal_status", "web_search"] + list(agent_mod.EXCLUDED_TOOLS)
+        tools = [SimpleNamespace(name=n, active=True) for n in names]
+        plugin = SimpleNamespace(context=SimpleNamespace(
+            provider_manager=SimpleNamespace(llm_tools=SimpleNamespace(func_list=tools))))
+        sent = set(agent_mod.ActionAgent(plugin)._toolset().names())
+        self.assertEqual(sent, {"mc_status", "mc_chop_tree", "mc_say", "mc_knowledge_note",
+                                "mc_her_memories", "mc_goal_status"})
+        for owner_tool in ("mc_visit", "mc_set_goal", "mc_knowledge_add", "mc_her_wish"):
+            self.assertIn(owner_tool, agent_mod.EXCLUDED_TOOLS)
 
 
 if __name__ == "__main__":

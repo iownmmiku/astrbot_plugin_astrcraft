@@ -28,10 +28,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
+
+try:
+    from .fileio import atomic_write_text
+except ImportError:  # 单测以顶层模块方式导入
+    from fileio import atomic_write_text
+
+# 本模块不依赖 AstrBot；在 AstrBot 里运行时，这个名字的日志会进 AstrBot 的日志
+_log = logging.getLogger("astrbot")
 
 # 队列默认上限（numen 也是 200）
 DEFAULT_CAP = 200
@@ -289,15 +298,20 @@ class Inbox:
         if not self._path:
             return
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             data = {
                 "entries": [asdict(e) for e in self._entries],
                 "dropped": self._dropped,
             }
-            self._path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            # 落盘失败不影响主流程（队列在内存里仍然是对的）
-            pass
+            # 原子写入：队列里是主人的指令，要跨重启保留。原来直接覆盖原文件，
+            # 写到一半崩溃会留下半截 JSON，下次启动被当成空队列、指令全丢。
+            atomic_write_text(self._path, json.dumps(data, ensure_ascii=False, indent=2))
+            self._save_failing = False
+        except Exception as exc:  # noqa: BLE001
+            # 落盘失败不影响主流程（队列在内存里仍然是对的），但要让人知道；
+            # 连续失败只报第一次，免得每来一个事件刷一条
+            if not getattr(self, "_save_failing", False):
+                self._save_failing = True
+                _log.warning("输入队列存盘失败（内存里的队列仍然有效，重启后可能丢失）：%s", exc)
 
     def _load(self) -> None:
         if not self._path or not self._path.exists():
@@ -315,10 +329,17 @@ class Inbox:
                 if str(d.get("text") or "").strip()
             ]
             self._dropped = int(data.get("dropped") or 0)
-        except Exception:  # noqa: BLE001
-            # 读坏了就当空的（不能因为一个坏文件让她起不来）
+        except Exception as exc:  # noqa: BLE001
+            # 读坏了就当空的（不能因为一个坏文件让她起不来），但先把坏档留一份：
+            # 下一次存盘会覆盖原文件，不留的话连排查的依据都没了
             self._entries = []
             self._dropped = 0
+            keep = self._path.with_name(self._path.name + ".corrupt")
+            try:
+                keep.write_bytes(self._path.read_bytes())
+                _log.warning("输入队列存档读不出来，按空队列启动；坏档已另存为 %s：%s", keep.name, exc)
+            except OSError as copy_exc:
+                _log.warning("输入队列存档读不出来，按空队列启动（坏档也没能另存：%s）：%s", copy_exc, exc)
 
     def clear(self) -> None:
         self._entries = []

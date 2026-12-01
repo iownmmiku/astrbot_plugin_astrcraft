@@ -21,7 +21,6 @@ import asyncio
 import functools
 import inspect
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
@@ -31,6 +30,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.core.agent.tool import ToolSet
 
+from .fileio import atomic_write_text
 from .bridge_client import (
     EngineClient,
     EngineConfig,
@@ -2034,7 +2034,40 @@ class MinecraftPlugin(McPerceptionTools, McSkillTools, McLifeTools, Star):
         if not self._cfg("remember_experiences", True):
             return
         self.memory.remember(kind, text, **kw)
-        self.memory.save()
+        self._save_memory_soon()
+
+    # 记忆最多多久落一次盘（秒）
+    MEMORY_SAVE_INTERVAL = 60.0
+
+    def _save_memory_soon(self) -> None:
+        """记忆攒一会儿再存，而不是每记一条就整份重写。
+
+        原来游戏里每句聊天、每个任务结果都会调一次 memory.save()：读出原文件和备份、
+        解析、再原子写回整份（本机约 120KB），全是同步 IO，跑在 AstrBot 共用的事件循环上。
+        现在距上次保存不到 MEMORY_SAVE_INTERVAL 秒就排一个延迟保存，同一窗口只存一次；
+        插件卸载时 terminate() 仍会强制保存，最多丢这一分钟内的新记忆（进程被强杀时）。
+        """
+        memory = self.memory
+        if not memory:
+            return
+        now = time.time()
+        last = getattr(self, "_memory_saved_at", 0.0)
+        if now - last >= self.MEMORY_SAVE_INTERVAL:
+            memory.save()
+            self._memory_saved_at = now
+            return
+        task = getattr(self, "_memory_flush_task", None)
+        if task is None or task.done():
+            delay = last + self.MEMORY_SAVE_INTERVAL - now
+            self._memory_flush_task = self._spawn_background(
+                self._flush_memory_later(delay), name="mc-memory-flush"
+            )
+
+    async def _flush_memory_later(self, delay: float) -> None:
+        await asyncio.sleep(max(0.0, delay))
+        if self.memory:
+            self.memory.save()  # 没有新内容时 save() 自己会跳过
+            self._memory_saved_at = time.time()
 
     async def _on_discovery(self, data: dict) -> None:
         """引擎报告"她发现了什么" → 记进记忆，值得就说出来。
@@ -2757,24 +2790,16 @@ class MinecraftPlugin(McPerceptionTools, McSkillTools, McLifeTools, Star):
             logger.warning("读取订阅存档失败，本次不恢复订阅（原文件保留不动）：%s", exc)
 
     def _save_subscribers(self) -> bool:
-        """原子写入：先写同目录临时文件再替换，写到一半崩溃也不会弄坏原档。"""
+        """原子写入（fileio.atomic_write_text），写到一半崩溃也不会弄坏原档。"""
         path = self._subscribers_path()
         if path is None:
             return False
-        tmp = path.with_name(path.name + ".tmp")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             payload = {"version": 1, "subscribers": sorted(self._subscribers)}
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning("保存订阅失败（重载后需要重新订阅）：%s", exc)
-            try:
-                tmp.unlink(missing_ok=True)
-            # **有意吞掉**：清理临时文件失败不影响结果，上面已经记过保存失败
-            except OSError:
-                pass
             return False
 
     @filter.command("mc说", alias={"mcsay"})
