@@ -493,6 +493,10 @@ class MinecraftPlugin(McPerceptionTools, McSkillTools, McLifeTools, Star):
             self.memory.save(force=True)
         if self.drives:
             self.drives.save()
+        knowledge = getattr(self, "knowledge", None)
+        if knowledge is not None:
+            # 检索攒下的教训使用计数（最多一分钟）补存。
+            knowledge.flush()
         if self.engine:
             try:
                 if self.engine.running and self.connected:
@@ -1541,6 +1545,10 @@ class MinecraftPlugin(McPerceptionTools, McSkillTools, McLifeTools, Star):
         只播报技能任务（kind=skill）：反射层的吃口饭、后退两步不值得说。
         """
         self._invalidate_brief()
+        # 长期目标正在等这个任务时立刻去核对结果，不再等满轮询间隔。
+        goals = getattr(self, "goals", None)
+        if goals is not None and callable(getattr(goals, "notify_task_finished", None)):
+            goals.notify_task_finished(data.get("task_id"))
         # 吃饭、后撤等反射不拥有玩家暂停，也不是当前计划步骤的执行结果。
         if data.get("kind") == "reflex":
             return

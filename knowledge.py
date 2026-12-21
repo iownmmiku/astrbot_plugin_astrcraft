@@ -48,6 +48,14 @@ MAX_LESSONS = 120
 MAX_LESSON_CHARS = 220
 # 每次喂回提示词最多几条
 RECALL_LIMIT = 5
+# 检索时只更新"用过几次"的计数，攒够这么久（秒）才落一次盘；
+# 新增、清空教训仍立即保存，插件卸载时 flush() 补存。
+USAGE_SAVE_INTERVAL = 60.0
+# 攻略提示最多列几篇
+DOC_HINT_LIMIT = 3
+# 攻略至少要和处境有这么多分的重合才提示：英文词（多为技能名、物品名）算 2 分，
+# 中文二字片段算 1 分。只重合一个"需要""可以"这类常见片段时多半是巧合。
+DOC_HINT_MIN_SCORE = 2
 
 # 中文里没有空格，所以关键词要按"字/词"切；英文按单词切。
 # 这是刻意不做向量检索的：不引依赖、不联网、结果可解释（能说清"为什么想起这条"）。
@@ -81,6 +89,11 @@ def _keywords(text: str) -> set[str]:
     return out
 
 
+def _hint_score(query_words: set[str], doc_words) -> int:
+    """处境和一篇攻略的重合分：英文词 2 分，中文二字片段 1 分。"""
+    return sum(2 if word.isascii() else 1 for word in query_words & doc_words)
+
+
 def _similar(a: str, b: str) -> float:
     """两个句子的相似度。
 
@@ -107,6 +120,15 @@ class KnowledgeBase:
         self._docs_dir = Path(docs_dir) if docs_dir else Path(__file__).resolve().parent / "skills_docs"
         self._lessons: list[dict] = []
         self._write_protected = False
+        # 检索只改使用计数时先记在内存里，按 USAGE_SAVE_INTERVAL 攒批落盘。
+        self._usage_dirty = False
+        self._usage_saved_at = time.monotonic()
+        # 攻略名 → (mtime_ns, size, 关键词)。攻略运行期间基本不变，
+        # 原来每次决策都重读、重切全部攻略（本机实测约 65ms，同步阻塞事件循环）。
+        self._doc_keyword_cache: dict[str, tuple[int, int, frozenset[str]]] = {}
+        # 攻略目录清单按目录修改时间缓存（增删、改名文件都会改变它）；
+        # 原来每次检索要扫 11 遍目录、逐个解析路径，本机实测约 5ms。
+        self._docs_listing: tuple[int, tuple[str, ...]] | None = None
         self._load()
 
     # ------------------------------------------------------------ 持久化
@@ -217,22 +239,53 @@ class KnowledgeBase:
             rows = [self._validated_lesson(row) for row in self._lessons[-MAX_LESSONS:]]
             raw = json.dumps(rows, ensure_ascii=False, indent=1, allow_nan=False).encode("utf-8")
             self._atomic_write(path, raw)
+            # 整份写入已包含内存里的使用计数。
+            self._usage_dirty = False
+            self._usage_saved_at = time.monotonic()
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning("保存教训库失败，原档保持不变：%s", exc)
             return False
 
+    def _save_usage_if_due(self) -> None:
+        """使用计数攒够 USAGE_SAVE_INTERVAL 才写一次盘。
+
+        原来每次决策检索到教训，都会把整个 lessons.json 重新序列化、刷盘、替换一遍，
+        跑在 AstrBot 共用的事件循环上；而这次改动的只是"用过几次"这类计数。
+        """
+        if not self._usage_dirty:
+            return
+        if time.monotonic() - self._usage_saved_at < USAGE_SAVE_INTERVAL:
+            return
+        if not self._save():
+            # 写保护或写入失败：等下一个窗口再试，不在每次检索时重复报错。
+            self._usage_saved_at = time.monotonic()
+
+    def flush(self) -> bool:
+        """把攒着的使用计数落盘（插件卸载时调用）。没有待存内容时不写盘。"""
+        if not self._usage_dirty:
+            return True
+        return self._save()
+
     # ------------------------------------------------------------ 攻略（人写的）
 
     def docs(self) -> list[str]:
-        if not self._docs_dir.exists():
+        try:
+            stamp = self._docs_dir.stat().st_mtime_ns
+        except OSError:
+            self._docs_listing = None
             return []
+        cached = self._docs_listing
+        if cached is not None and cached[0] == stamp:
+            return list(cached[1])
         root = self._docs_dir.resolve()
         # 只登记目录内的普通 Markdown；指向目录外的符号链接也不能作为攻略。
-        return sorted(
+        names = sorted(
             p.stem for p in self._docs_dir.glob("*.md")
             if p.is_file() and p.resolve().parent == root
         )
+        self._docs_listing = (stamp, tuple(names))
+        return names
 
     def read_doc(self, name: str) -> str | None:
         want = str(name or "").strip().lower().removesuffix(".md")
@@ -249,6 +302,21 @@ class KnowledgeBase:
         except Exception as exc:  # noqa: BLE001
             logger.info("读攻略 %s 失败：%s", want, exc)
             return None
+
+    def _doc_keywords(self, name: str) -> frozenset[str]:
+        """攻略的关键词，按文件修改时间和大小缓存；文件变了才重新读取。"""
+        path = self._docs_dir / f"{name}.md"
+        try:
+            st = path.stat()
+        except OSError:
+            self._doc_keyword_cache.pop(name, None)
+            return frozenset()
+        cached = self._doc_keyword_cache.get(name)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        words = frozenset(_keywords(self.read_doc(name) or ""))
+        self._doc_keyword_cache[name] = (st.st_mtime_ns, st.st_size, words)
+        return words
 
     # ------------------------------------------------------------ 教训（她自己写的）
 
@@ -356,16 +424,24 @@ class KnowledgeBase:
                 les["used"] = int(les.get("used") or 0) + 1
                 les["used_at"] = time.time()
                 parts.append(f"· {les.get('text')}")
-            self._save()
+            self._usage_dirty = True
+            self._save_usage_if_due()
 
-        # 2) 攻略：命中关键词就提示"可以读哪篇"
-        hits = []
+        # 2) 攻略：按和处境重合的程度排序，提示"可以读哪几篇"。
+        #    原来按文件名字母序取前 3 篇：挖铁矿时提示的是 blueprint/building/exploration，
+        #    模型照着去读，白白用掉一次观察机会。
+        ranked = []
         for name in self.docs():
-            doc = self.read_doc(name) or ""
-            if q & _keywords(doc):
-                hits.append(name)
-        if hits:
-            parts.append("（相关攻略：" + "、".join(f"mc_load_skill({h})" for h in hits[:3]) + "）")
+            score = _hint_score(q, self._doc_keywords(name))
+            if score >= DOC_HINT_MIN_SCORE:
+                ranked.append((score, name))
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        if ranked:
+            parts.append(
+                "（相关攻略："
+                + "、".join(f"mc_load_skill({name})" for _, name in ranked[:DOC_HINT_LIMIT])
+                + "）"
+            )
 
         # 3) 世界笔记
         notes = self.notes(limit=8)

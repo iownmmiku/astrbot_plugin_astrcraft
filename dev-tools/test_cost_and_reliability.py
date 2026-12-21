@@ -10,6 +10,9 @@
 7. 推送合并：一个窗口内的消息合成一条发（原来逐条发，容易刷屏）。
 8. 进服 / 退服 / 订阅只给管理员；退订不限。
 9. 引擎输出读取：一次切完缓冲区，半行留到下一块，行不丢不乱。
+10. 记忆攒批保存；11. 状态文件原子写入；12. 自主代理不带主人专用工具。
+13. 知识库检索：攻略切词结果缓存、提示按相关度排序；检索只改使用计数时不整份重写教训库。
+14. 长期目标：任务结束通知或暂停立刻叫醒正在等待的步骤（原来要等满轮询间隔）。
 """
 
 from __future__ import annotations
@@ -600,6 +603,160 @@ class AgentToolsetTests(unittest.TestCase):
                                 "mc_her_memories", "mc_goal_status"})
         for owner_tool in ("mc_visit", "mc_set_goal", "mc_knowledge_add", "mc_her_wish"):
             self.assertIn(owner_tool, agent_mod.EXCLUDED_TOOLS)
+
+
+# ---------------------------------------------------------------- 13. 知识库检索
+knowledge_mod = _paths.plugin_module("knowledge")
+
+
+def knowledge_with_docs(root: Path, docs: dict[str, str]):
+    docs_dir = root / "docs"
+    docs_dir.mkdir()
+    for name, text in docs.items():
+        (docs_dir / f"{name}.md").write_text(text, encoding="utf-8")
+    return knowledge_mod.KnowledgeBase(root / "data", docs_dir=docs_dir), docs_dir
+
+
+class KnowledgeRecallTests(unittest.TestCase):
+    def test_docs_are_read_once_until_they_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            kb, docs_dir = knowledge_with_docs(Path(d), {
+                "mining": "挖铁矿要用石镐，下矿洞前带火把。",
+                "food": "饿了先吃随身食物，没有就去打猎。",
+            })
+            with patch.object(kb, "read_doc", wraps=kb.read_doc) as read_doc:
+                for _ in range(5):
+                    self.assertIn("mc_load_skill(mining)", kb.recall("去挖铁矿 带火把"))
+                self.assertEqual(read_doc.call_count, 2)  # 原来每次检索都重读全部攻略：10 次
+                (docs_dir / "mining.md").write_text("挖铁矿要用石镐，铁矿常在山洞里。新增一段。", encoding="utf-8")
+                kb.recall("去挖铁矿 带火把")
+                self.assertEqual(read_doc.call_count, 3)  # 改过的那篇重新读取
+                (docs_dir / "night.md").write_text("天黑前点火把，回基地睡觉。", encoding="utf-8")
+                self.assertIn("mc_load_skill(night)", kb.recall("天黑了 点火把 回基地"))  # 新增攻略能被发现
+
+    def test_doc_hints_are_ranked_by_relevance(self):
+        with tempfile.TemporaryDirectory() as d:
+            kb, _ = knowledge_with_docs(Path(d), {
+                "alpha": "盖房子需要木板。",  # 只和处境重合"需要"
+                "building": "庇护所需要门和床。",  # 只重合"需要"
+                "mining": "mine_ores 挖铁矿前确认有石镐；铁矿在山洞里。",
+            })
+            hint = kb.recall("去挖铁矿 需要石镐 mine_ores")
+            self.assertIn("mc_load_skill(mining)", hint)
+            # 原来按字母序取前 3 篇，alpha、building 这种只碰巧重合一个词的也排在前面。
+            self.assertNotIn("mc_load_skill(alpha)", hint)
+            self.assertNotIn("mc_load_skill(building)", hint)
+
+    def test_recall_batches_usage_saves(self):
+        with tempfile.TemporaryDirectory() as d:
+            kb, _ = knowledge_with_docs(Path(d), {})
+            self.assertIn("记住了", kb.add_lesson("挖铁矿前先确认手上有石镐", tags=["mine_ores"]))
+            path = Path(d) / "data" / "knowledge" / "lessons.json"
+            with patch.object(kb, "_atomic_write", wraps=kb._atomic_write) as write:
+                for _ in range(20):
+                    self.assertIn("石镐", kb.recall("去挖铁矿"))
+                self.assertEqual(write.call_count, 0)  # 原来每次检索都整份重写：20 次
+                self.assertEqual(kb.lessons()[0]["used"], 20)  # 计数照常记在内存里
+                kb._usage_saved_at -= knowledge_mod.USAGE_SAVE_INTERVAL + 1
+                kb.recall("去挖铁矿")
+                self.assertEqual(write.call_count, 1)  # 窗口到期补存一次
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))[0]["used"], 21)
+                self.assertTrue(kb.flush())
+                self.assertEqual(write.call_count, 1)  # 没有新计数时不写盘
+                kb.recall("去挖铁矿")
+                self.assertTrue(kb.flush())
+                self.assertEqual(write.call_count, 2)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))[0]["used"], 22)
+            self.assertIn("石镐", knowledge_mod.KnowledgeBase(Path(d) / "data").recall("去挖铁矿"))
+
+    def test_new_lesson_is_still_saved_immediately(self):
+        with tempfile.TemporaryDirectory() as d:
+            kb, _ = knowledge_with_docs(Path(d), {})
+            kb.add_lesson("挖铁矿前先确认手上有石镐", tags=["mine_ores"])
+            restarted = knowledge_mod.KnowledgeBase(Path(d) / "data")
+            self.assertEqual(len(restarted.lessons()), 1)
+
+    async def _terminate(self, plugin):
+        await plugin.terminate()
+
+    def test_terminate_flushes_usage_counts(self):
+        knowledge = Mock()
+        p = object.__new__(Plugin)
+        p.config = {}
+        p._background_tasks = set()
+        p._supervise_task = None
+        p.webui = None
+        p.goals = p.life = p.memory = p.drives = p.engine = None
+        p.knowledge = knowledge
+        asyncio.run(self._terminate(p))
+        knowledge.flush.assert_called_once_with()
+
+
+# ---------------------------------------------------------------- 14. 长期目标唤醒
+goals_mod = _paths.plugin_module("goals")
+
+
+class SlowPollEngine:
+    """技能一直在跑，直到测试把它标成完成；只记录状态查询次数。"""
+
+    def __init__(self):
+        self.status = "running"
+        self.entered = asyncio.Event()
+        self.status_calls = 0
+
+    async def __call__(self, method, params, **kwargs):
+        if method == "skill.run":
+            self.entered.set()
+            return {"task_id": "task-1"}
+        if method == "task.status":
+            self.status_calls += 1
+            return {"status": self.status, "result": {"ok": True}}
+        return {"ok": True}
+
+
+class GoalWakeTests(unittest.IsolatedAsyncioTestCase):
+    async def start_goal(self):
+        engine = SlowPollEngine()
+        manager = goals_mod.GoalManager(engine_call=engine)
+        self.addAsyncCleanup(manager.stop)
+        await manager.start(plan=goals_mod.GoalPlan("logs", [goals_mod.GoalStep("chop_tree", {"count": 8})]))
+        await engine.entered.wait()
+        await asyncio.sleep(0.05)  # 步骤已经进入等待
+        return manager, engine
+
+    async def test_finished_notice_wakes_waiting_step(self):
+        manager, engine = await self.start_goal()
+        engine.status = "done"
+        started = time.monotonic()
+        manager.notify_task_finished("task-1")
+        await asyncio.wait_for(manager._task, 1.0)  # 原来要等第一次轮询（1.5 秒后）
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(manager.status, goals_mod.GOAL_DONE)
+
+    async def test_notice_for_another_task_is_ignored(self):
+        manager, engine = await self.start_goal()
+        manager.notify_task_finished("task-other")
+        await asyncio.sleep(0.2)
+        self.assertEqual(engine.status_calls, 0)  # 别的任务结束不会让它提前查询
+        engine.status = "done"
+        manager.notify_task_finished("task-1")
+        await asyncio.wait_for(manager._task, 1.0)
+        self.assertEqual(manager.status, goals_mod.GOAL_DONE)
+
+    async def test_pause_is_seen_without_waiting_for_poll(self):
+        manager, engine = await self.start_goal()
+        started = time.monotonic()
+        await manager.pause()
+        while manager.attempt and time.monotonic() - started < 1.0:
+            await asyncio.sleep(0.01)
+        self.assertEqual(manager.attempt, 0)  # 步骤已经按"被暂停"收尾
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    async def test_plugin_forwards_task_finished_to_goals(self):
+        p = object.__new__(Plugin)
+        p.goals = Mock()
+        await p._on_task_finished({"task_id": "task-7", "kind": "reflex"})
+        p.goals.notify_task_finished.assert_called_once_with("task-7")
 
 
 if __name__ == "__main__":

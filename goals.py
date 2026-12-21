@@ -205,6 +205,30 @@ class GoalManager:
         self._control_lock = asyncio.Lock()
         self._resume_task_id: str | None = None
         self._planning_tasks: set[asyncio.Task] = set()
+        # 当前任务结束（引擎通知）或主人暂停时置位，让等待中的步骤立刻核对；轮询只作后备。
+        self._step_wake = asyncio.Event()
+
+    def notify_task_finished(self, task_id: str | None = None) -> None:
+        """引擎报告某个任务结束（task.finished）：正在等这个任务的步骤立即去核对状态。
+
+        原来步骤结束只靠轮询 task.status（间隔 1.5 秒起、逐次拉长到 5 秒），
+        技能做完后平均要多等约 2.5 秒、最多 5 秒才开始下一步。
+        """
+        current = self.current_task_id
+        if current and (task_id is None or str(task_id) == str(current)):
+            self._step_wake.set()
+
+    async def _wait_for_task_change(self, interval: float) -> None:
+        """等到任务结束通知、暂停，或者轮询间隔到期，以先到者为准。"""
+        if self._step_wake.is_set():
+            return
+        sleeper = asyncio.ensure_future(asyncio.sleep(interval))
+        waiter = asyncio.ensure_future(self._step_wake.wait())
+        try:
+            await asyncio.wait({sleeper, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeper.cancel()
+            waiter.cancel()
 
     def invalidate_pending(self) -> None:
         """Invalidate a pending model plan before a control operation awaits I/O."""
@@ -318,6 +342,8 @@ class GoalManager:
                 return "当前没有正在进行的目标"
             self.status = GOAL_PAUSED
             self._interruption_generation += 1
+            # 正在等任务的步骤立刻看到暂停，不用等这一圈轮询间隔走完。
+            self._step_wake.set()
             self._pause_event.clear()
             # Keep the cancelled Task's checkpoint for supported collection skills.
             if self.current_task_id:
@@ -497,21 +523,25 @@ class GoalManager:
             await self._safe_cancel_current()
             return {"ok": False, "interrupted": True}
 
-        # 轮询直到结束。技能可能跑几分钟，所以轮询间隔逐渐拉长。
+        # 等到结束：引擎的 task.finished 通知会立刻叫醒这里（见 notify_task_finished）；
+        # 轮询作为后备（通知丢失、旧引擎），技能可能跑几分钟，所以间隔逐渐拉长。
         interval = 1.5
         waited = 0.0
         status_errors = 0
+        self._step_wake.clear()
         while True:
             if self._cancel_requested:
                 await self._safe_cancel_current()
                 return {"ok": False, "reason": "目标被放弃"}
             if self._interruption_generation != interruption:
                 return {"ok": False, "interrupted": True}
-            await asyncio.sleep(interval)
+            await self._wait_for_task_change(interval)
             if self._interruption_generation != interruption:
                 return {"ok": False, "interrupted": True}
             waited += interval
             interval = min(5.0, interval * 1.2)
+            # 先清掉通知再查状态：查询期间到达的通知留给下一圈，不会丢。
+            self._step_wake.clear()
             try:
                 st = await self._call("task.status", {"task_id": task_id})
             except Exception as exc:  # noqa: BLE001
