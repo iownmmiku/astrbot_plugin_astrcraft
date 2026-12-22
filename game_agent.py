@@ -137,6 +137,52 @@ class GameEventShim:
         return _PlainResultShim(str(text))
 
 
+class RecentDialogue:
+    """每个玩家最近和她说过的几句话，让"再来一点""刚才那个不用了"接得上前文。
+
+    长期记忆不能代替它：那边按关键词打分检索，"再来一点"和上一句没有共同的词，
+    旧聊天一多，刚说完的那句反而排不进去。
+
+    只在内存里，按玩家分开存：别人说的话不会混进这个玩家的对话里。
+    """
+
+    MAX_LINES = 6       # 约三个来回
+    MAX_CHARS = 120     # 单句上限，防止一句长话占满提示词
+    MAX_AGE = 900.0     # 超过这么久就不算"刚才"（秒）
+    MAX_PLAYERS = 50
+
+    def __init__(self) -> None:
+        self._lines: dict[str, list[tuple[float, str, str]]] = {}
+
+    @staticmethod
+    def _key(player: str) -> str:
+        return str(player or "").strip().lower()
+
+    def add(self, player: str, speaker: str, text: str, *, now: float | None = None) -> None:
+        key = self._key(player)
+        text = " ".join(str(text or "").split())
+        if not key or not text:
+            return
+        if len(text) > self.MAX_CHARS:
+            text = text[: self.MAX_CHARS - 1] + "…"
+        # 先取出再放回：字典顺序就是"最近说过话"的顺序，超员时丢最久没说话的
+        lines = self._lines.pop(key, [])
+        lines.append((time.time() if now is None else now, speaker, text))
+        self._lines[key] = lines[-self.MAX_LINES:]
+        while len(self._lines) > self.MAX_PLAYERS:
+            self._lines.pop(next(iter(self._lines)))
+
+    def render(self, player: str, *, now: float | None = None) -> str:
+        now = time.time() if now is None else now
+        lines = [f"{speaker}：{text}" for at, speaker, text in self._lines.get(self._key(player), [])
+                 if now - at <= self.MAX_AGE]
+        if not lines:
+            return ""
+        # 写明是旧话：否则模型会把上一句的要求再做一遍
+        return (f"【你和 {player} 刚才的对话】（从旧到新，都是之前说过的，"
+                "只用来看懂下面这句话指什么，不要重做）\n" + "\n".join(lines))
+
+
 class GameChatAgent:
     """游戏内聊天的工具调用循环。
 
@@ -311,6 +357,10 @@ class GameChatAgent:
         parts = [f"【你当前的状态】\n{brief}"]
         if memos:
             parts.append(f"【你记得的事】\n{memos}")
+        dialogue = getattr(plugin, "_game_dialogue", None)
+        recent = dialogue.render(sender) if isinstance(dialogue, RecentDialogue) else ""
+        if recent:
+            parts.append(recent)
         parts.append(f"【{sender} 对你说】{message}")
         user_text = "\n\n".join(parts)
 

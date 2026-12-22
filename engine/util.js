@@ -76,10 +76,17 @@ async function waitFor(cond, { timeoutMs = 10000, intervalMs = 50, message = '�
  * （`.floored()` 在 blockAt 里、`.offset()` 在攻击瞄准里），传普通对象会直接
  * 抛 "pos.floored is not a function"。这类错误只在真实运行时才暴露，
  * 所以所有要交给 mineflayer 的坐标一律从这里构造。
+ *
+ * 类只取一次，存在 Vec3Class 里，不要写回函数体内的 `require('vec3')`：
+ * Node 只给"第一个加载该模块的目录"缓存解析结果，而 vec3 总是先被 mineflayer 加载，
+ * 所以这里每次 require 都会重新解析路径（实测约 20 微秒，读一格方块本身不到 1 微秒）。
+ * 扫描一次要构造几千到上万个坐标，这个开销会直接变成事件循环的停顿。
  */
+let Vec3Class = null;
+
 function vec3(x, y, z) {
-  const { Vec3 } = require('vec3');
-  return new Vec3(Number(x) || 0, Number(y) || 0, Number(z) || 0);
+  if (!Vec3Class) Vec3Class = require('vec3').Vec3;
+  return new Vec3Class(Number(x) || 0, Number(y) || 0, Number(z) || 0);
 }
 
 /** 方块坐标 → 方块中心浮点坐标（Vec3） */

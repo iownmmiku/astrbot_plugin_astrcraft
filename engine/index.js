@@ -597,8 +597,8 @@ rpc.handle(
       radius: Number(params.radius) || 16,
       limit: Math.min(100, Number(params.limit) || 30),
     });
-    // 如实报告"有没有扫完"：扫不完时上层该建议换个地方，而不是以为这里真没有
-    return { count: blocks.length, blocks, truncated: !!blocks.truncated };
+    // 如实报告"有没有扫完、看到多远"：扫不完时上层该建议换个地方，而不是以为这里真没有
+    return { count: blocks.length, blocks, truncated: !!blocks.truncated, scanned_radius: blocks.scannedRadius ?? null };
   }),
 );
 

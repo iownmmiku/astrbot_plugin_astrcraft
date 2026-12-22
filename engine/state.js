@@ -86,6 +86,13 @@ const NOTABLE_MOBS = new Set([
   'sniffer', 'goat', 'llama', 'mooshroom', 'bee', 'strider', 'magma_cube', 'slime',
 ]);
 
+/** 一次方块扫描至少会看这么多格，之后才受时间上限约束 */
+const SCAN_MIN_CELLS = 5000;
+/** 一次方块扫描最多占用事件循环多久（毫秒） */
+const SCAN_MAX_MS = 120;
+/** 列距离与结果距离的最大偏差：站位在方块内偏移最多 √0.5，再加上距离保留一位小数的舍入 */
+const COLUMN_SLACK = 0.8;
+
 class StateTracker {
   /**
    * @param {object} o
@@ -344,23 +351,29 @@ class StateTracker {
     }
     cols.sort((a, b) => a.d - b.d);
 
-    const found = [];
-    let worstKept = Infinity; // 已保留结果里的最远距离
-    // **硬性工作量预算**：无论找不找得到，都不能把事件循环占住超过这么多格。
+    // 只保留最近的 keep 个，始终按距离升序。
+    // 不能先全收下再排序：目标很密时（脚下全是石头）会攒下上万个结果，
+    // 而且每收一个就重算一遍最远距离，开销随数量平方增长。
+    const keep = Math.max(1, Math.floor(Number(limit)) || 30);
+    const kept = [];
+    // **硬性工作量预算**：无论找不找得到，都不能把事件循环占住太久。
     //
-    // 为什么必须有：上面的"提前退出"只在**已经凑够 limit 个结果**时才生效。
-    // 实测扫一个附近根本不存在的方块（比如在针叶林里找 oak_log）时，
-    // 它会老老实实扫完所有列——r=32 时约 5.4 万次 blockAt，阻塞引擎 8 秒。
-    // 真人的做法是"这一带没有，换个地方看"，而不是原地把所有格子读完。
-    // 实测：12000 次查询约 2.2 秒（仍有阻塞告警），5000 次约 1 秒以内。
-    // 宁可"只看了近处、建议换个方向"，也不要让引擎卡住——她卡住就等于站着不动。
-    const BUDGET = 5000;
+    // 为什么必须有：上面的"提前退出"只在**已经凑够 keep 个结果**时才生效。
+    // 扫一个附近根本不存在的方块（比如在针叶林里找 oak_log）时，它会扫完所有列。
+    //
+    // 预算分两段：前 SCAN_MIN_CELLS 格一定会看；之后只要还没超过 SCAN_MAX_MS 就继续，
+    // 正常机器上几毫秒就能把 16 格半径看完。慢机器到点就停，并如实标记没扫完。
+    // （旧实现固定只看 5000 格，半径 16 实际只看到约 9 格。）
+    const startedAt = performance.now();
     let work = 0;
     let truncated = false;
+    let scannedRadius = r;
     for (const col of cols) {
-      if (found.length >= limit && col.d > worstKept) break; // 安全提前退出
-      if (work > BUDGET) {
+      // col.d 是相对脚下方块算的，结果距离是相对实际站位算的，两者最多差 COLUMN_SLACK
+      if (kept.length >= keep && col.d > kept[kept.length - 1].distance + COLUMN_SLACK) break; // 安全提前退出
+      if (work >= SCAN_MIN_CELLS && performance.now() - startedAt > SCAN_MAX_MS) {
         truncated = true;
+        scannedRadius = Math.floor(col.d);
         break;
       }
       for (let y = yMin; y <= yMax; y += 1) {
@@ -376,20 +389,22 @@ class StateTracker {
         }
         const d = distance({ x: col.x + 0.5, y: y + 0.5, z: col.z + 0.5 }, pos);
         if (d > r) continue;
-        found.push({ name, x: col.x, y, z: col.z, distance: round(d, 1), diggable: !!block.diggable });
-        if (found.length >= limit) {
-          worstKept = Math.max(...found.map((f) => f.distance));
-        }
+        const rounded = round(d, 1);
+        if (kept.length >= keep && rounded >= kept[kept.length - 1].distance) continue;
+        // 插到同距离的后面，顺序和"全收下再稳定排序"一致
+        let at = kept.length;
+        while (at > 0 && kept[at - 1].distance > rounded) at -= 1;
+        kept.splice(at, 0, { name, x: col.x, y, z: col.z, distance: rounded, diggable: !!block.diggable });
+        if (kept.length > keep) kept.pop();
       }
     }
-    found.sort((a, b) => a.distance - b.distance);
-    const out = found.slice(0, limit);
-    // 把"没扫完"如实带出去：否则上层会以为"这一带真的没有"，
+    // 把"没扫完"和实际看到多远如实带出去：否则上层会以为"这一带真的没有"，
     // 而真相是"只看了最近的这些格子"。
     if (truncated) {
-      Object.defineProperty(out, 'truncated', { value: true, enumerable: false });
+      Object.defineProperty(kept, 'truncated', { value: true, enumerable: false });
     }
-    return out;
+    Object.defineProperty(kept, 'scannedRadius', { value: scannedRadius, enumerable: false });
+    return kept;
   }
 
   /** 找最近的指定方块（技能层用，不经过 LLM） */

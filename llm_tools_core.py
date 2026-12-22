@@ -100,16 +100,17 @@ class McPerceptionTools:
 
         Args:
             target(string): 要找的东西，方块名（如 oak_log、iron_ore、crafting_table）或生物名（如 cow、zombie）。中文也行（木头、铁矿、牛、僵尸）
-            radius(number): 扫描半径（格），默认 16，**最大 16**（再大一次要读几万个格子，会把引擎卡住几秒——她整个人就停住了）
+            radius(number): 扫描半径（格），默认 16，**最大 16**；16 格内没有就换个方向走远点再扫
         """
         if not await self._ensure_engine():
             yield event.plain_result("引擎未运行")
             return
         try:
             names = _translate_scan_target(target)
+            radius = max(1, min(16, int(radius)))
             r = await self.engine.call(
                 "block.scan",
-                {"names": names, "radius": max(1, min(16, int(radius))), "limit": 20},
+                {"names": names, "radius": radius, "limit": 20},
                 timeout=FAST_TIMEOUT,
             )
         except EngineError as exc:
@@ -118,11 +119,11 @@ class McPerceptionTools:
         blocks = r.get("blocks") or []
         if not blocks:
             hint = (
-                "这一带只看了最近的格子（范围太大没扫完），换个方向或走近点再扫。"
+                "这一带只看了最近的格子（没扫完），换个方向或走近点再扫。"
                 if r.get("truncated")
                 else "可以先用 mc_status 看看周围环境，或者走到别处再扫。"
             )
-            yield event.plain_result(f"半径 {radius} 格内没找到 {target}。{hint}")
+            yield event.plain_result(f"半径 {_scanned_radius(r, radius)} 格内没找到 {target}。{hint}")
             return
         lines = [f"找到 {r.get('count')} 个 {target}（最多显示 10 个）："]
         for b in blocks[:10]:
@@ -729,10 +730,14 @@ class McPerceptionTools:
         try:
             box = None
             if not (x or y or z):
-                found = await self.engine.call("block.scan", {"names": ["chest", "barrel"], "radius": 24, "limit": 1}, timeout=FAST_TIMEOUT)
+                # 引擎一次最多扫 16 格，按实际看到的范围说，别报一个没看过的距离
+                found = await self.engine.call("block.scan", {"names": ["chest", "barrel"], "radius": 16, "limit": 1}, timeout=FAST_TIMEOUT)
                 blocks = found.get("blocks") or []
                 if not blocks:
-                    yield event.plain_result("附近 24 格内没有箱子。可以先用 mc_store_items 让它造一个。")
+                    yield event.plain_result(
+                        f"附近 {_scanned_radius(found, 16)} 格内没看到箱子，更远的地方没有查。"
+                        "记得箱子在哪就走近点再试或直接给坐标；确实没有再用 mc_store_items 造一个。"
+                    )
                     return
                 box = blocks[0]
             else:
@@ -800,6 +805,14 @@ _TARGET_ALIASES = {
     "水": ["water"],
     "岩浆": ["lava"],
 }
+
+
+def _scanned_radius(result: dict, requested: int) -> int:
+    """这次扫描实际看到多远：没扫完时用引擎报的半径，不能把没看过的范围说成"没有"。"""
+    seen = result.get("scanned_radius") if isinstance(result, dict) else None
+    if isinstance(seen, (int, float)) and not isinstance(seen, bool) and seen > 0:
+        return min(int(seen), requested)
+    return requested
 
 
 def _translate_scan_target(target: str) -> list[str]:

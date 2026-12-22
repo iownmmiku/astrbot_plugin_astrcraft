@@ -46,7 +46,7 @@ from .memory import MemoryStore
 from .drives import DriveSystem
 from .life import LifeLoop
 from .datadir import resolve_data_dir
-from .game_agent import GameChatAgent
+from .game_agent import GameChatAgent, RecentDialogue
 from .perception_agent import PerceptionAgent
 from .action_agent import ActionAgent
 from .knowledge import KnowledgeBase
@@ -1818,6 +1818,10 @@ class MinecraftPlugin(McPerceptionTools, McSkillTools, McLifeTools, Star):
         low = text.lower()
         return any(n.lower() in low for n in names)
 
+    def _dialogue(self) -> RecentDialogue:
+        """和各个玩家最近的对话（只在内存里，插件重载就清空）。"""
+        return self.__dict__.setdefault("_game_dialogue", RecentDialogue())
+
     async def _reply_in_game(self, sender: str, message: str) -> None:
         """在游戏内回应玩家。
 
@@ -1872,11 +1876,16 @@ class MinecraftPlugin(McPerceptionTools, McSkillTools, McLifeTools, Star):
                     context_parts = [f"你在 Minecraft 服务器里游玩。\n当前状态：\n{brief}"]
                     if memos:
                         context_parts.append(f"你记得的事：\n{memos}")
+                    recent = self._dialogue().render(sender)
+                    if recent:
+                        context_parts.append(recent)
                     context_parts.append(f"玩家 {sender} 对你说：{message}")
                     context_parts.append("用一句话回应（不超过 40 字），符合你的身份与当前处境。")
 
                     reply = await self._llm("\n\n".join(context_parts), system, kind="chat")
 
+                # 前文在生成回复之后才记：这句话本身已经单独写进提示词，不能再当"刚才的对话"
+                self._dialogue().add(sender, sender, message)
                 if not reply:
                     return
                 # 回复内容可能被玩家用提示词注入成 "/op xxx"：去掉开头的斜杠再说
@@ -1885,6 +1894,7 @@ class MinecraftPlugin(McPerceptionTools, McSkillTools, McLifeTools, Star):
                     return
                 if self.engine and self.engine.running:
                     await self.engine.say(text)
+                    self._dialogue().add(sender, "你", text)
                     # 自己说过的话也算经历（下次她可能记得"我跟他聊过什么"）
                     if self.memory:
                         await self._maybe_remember("social", f"我跟 {sender} 说：{text}", tags=[sender], weight=2, dedupe_window=60)
